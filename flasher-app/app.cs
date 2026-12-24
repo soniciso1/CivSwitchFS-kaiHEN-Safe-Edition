@@ -325,6 +325,7 @@ namespace Switch2SafeFlasher
         public string Port;
         public string Chip;
         public string Mac;
+        public bool NativeUsbBoot;
     }
 
     internal sealed class ProgressState
@@ -689,6 +690,7 @@ namespace Switch2SafeFlasher
                     board.Port = port;
                     board.Chip = chip;
                     board.Mac = mac;
+                    board.NativeUsbBoot = IsNativeUsbBoot(port);
                     return board;
                 }
                 if (output.IndexOf("ESP32", StringComparison.OrdinalIgnoreCase) >= 0)
@@ -735,11 +737,38 @@ namespace Switch2SafeFlasher
             return null;
         }
 
+        private static bool IsNativeUsbBoot(string port)
+        {
+            try
+            {
+                using (ManagementObjectSearcher searcher = new ManagementObjectSearcher(
+                    "SELECT Name, DeviceID FROM Win32_PnPEntity"))
+                {
+                    foreach (ManagementObject obj in searcher.Get())
+                    {
+                        string name = Convert.ToString(obj["Name"]);
+                        string id = Convert.ToString(obj["DeviceID"]);
+                        if (name.EndsWith("(" + port + ")", StringComparison.OrdinalIgnoreCase) &&
+                            id.StartsWith(@"USB\VID_303A&PID_0002", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
         private static string ProbePort(Tools tools, string port)
         {
             ProcessStartInfo info = new ProcessStartInfo(
                 tools.Esptool,
-                "--port " + port + " --baud 115200 --before default-reset --after hard-reset chip-id");
+                "--port " + port + " --baud 115200 " +
+                (IsNativeUsbBoot(port) ? "--before no-reset --after no-reset" : "--before default-reset --after hard-reset") +
+                " chip-id");
             ConfigureProcess(info);
 
             using (Process process = new Process())
@@ -856,7 +885,9 @@ namespace Switch2SafeFlasher
             }
 
             string args = "--port " + board.Port +
-                " --baud 460800 --before default-reset --after hard-reset write-flash 0x0 \"" +
+                " --baud 460800 " +
+                (board.NativeUsbBoot ? "--before no-reset --after no-reset" : "--before default-reset --after hard-reset") +
+                " write-flash 0x0 \"" +
                 firmware + "\"";
 
             ProcessStartInfo info = new ProcessStartInfo(tools.Esptool, args);
@@ -1456,6 +1487,8 @@ namespace Switch2SafeFlasher
         private readonly Label status;
         private readonly Button flash;
         private readonly string picoDir;
+        private string detectedDrive;
+        private bool showFlashResult;
 
         public PicoForm(string exeDir)
         {
@@ -1483,7 +1516,7 @@ namespace Switch2SafeFlasher
             Button refresh = new Button();
             refresh.Text = "Refresh";
             refresh.Bounds = new Rectangle(330, 60, 80, 26);
-            refresh.Click += delegate { Detect(); };
+            refresh.Click += delegate { showFlashResult = false; Detect(); };
             Controls.Add(refresh);
 
             flash = new Button();
@@ -1534,17 +1567,38 @@ namespace Switch2SafeFlasher
         {
             string drive = FindDrive();
             flash.Enabled = drive != null;
-            if (drive == null) { status.Text = "No BOOTSEL drive found. Hold BOOTSEL and plug the Pico in."; return; }
+            if (drive == null)
+            {
+                detectedDrive = null;
+                if (!showFlashResult)
+                    status.Text = "No BOOTSEL drive found. Hold BOOTSEL and plug the Pico in.";
+                return;
+            }
+
+            if (!string.Equals(detectedDrive, drive, StringComparison.OrdinalIgnoreCase))
+                showFlashResult = false;
+            detectedDrive = drive;
+
             string info = Path.Combine(drive, "INFO_UF2.TXT");
             string model = "";
             try { if (File.Exists(info)) model = File.ReadAllText(info); } catch { }
-            if (model.IndexOf("Pico 2", StringComparison.OrdinalIgnoreCase) >= 0) variant.SelectedIndex = 2;
-            else if (model.IndexOf("Pico", StringComparison.OrdinalIgnoreCase) >= 0) variant.SelectedIndex = 0;
-            status.Text = "Found " + drive + (model.Length > 0 ? " (" + (model.Split('\n')[0].Trim()) + ")" : "");
+
+            // Select the MCU family without changing the user's US/JIS choice.
+            int layout = variant.SelectedIndex == 1 || variant.SelectedIndex == 3 ? 1 : 0;
+            if (model.IndexOf("RP2350", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                model.IndexOf("Pico 2", StringComparison.OrdinalIgnoreCase) >= 0)
+                variant.SelectedIndex = 2 + layout;
+            else if (model.IndexOf("RP2040", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                model.IndexOf("Pico", StringComparison.OrdinalIgnoreCase) >= 0)
+                variant.SelectedIndex = layout;
+
+            if (!showFlashResult)
+                status.Text = "Found " + drive + (model.Length > 0 ? " (" + (model.Split('\n')[0].Trim()) + ")" : "");
         }
 
         private void Flash()
         {
+            showFlashResult = true;
             string drive = FindDrive();
             if (drive == null) { status.Text = "No BOOTSEL drive. Hold BOOTSEL, plug in, then press Refresh."; return; }
             string[] names = { "civ7-pico1.uf2", "civ7-pico1-jis.uf2", "civ7-pico2.uf2", "civ7-pico2-jis.uf2" };
@@ -2750,9 +2804,13 @@ namespace Switch2SafeFlasher
                 SetProgress(100);
                 SetStatus(
                     "DONE  \u00b7  CIVSWITCHFS-KAIHEN",
-                    "Join Wi-Fi SWITCH2  \u00b7  password 12345678  \u00b7  http://192.168.4.1",
+                    board.NativeUsbBoot
+                        ? "Press RST to restart the board."
+                        : "Join Wi-Fi SWITCH2  \u00b7  password 12345678  \u00b7  http://192.168.4.1",
                     Green);
-                AppendLog("SUCCESS: board flashed and restarted.");
+                AppendLog(board.NativeUsbBoot
+                    ? "SUCCESS: firmware verified. Press RST to restart the board."
+                    : "SUCCESS: board flashed and restarted.");
                 btnFlash.Text = "FLASH AGAIN";
                 btnFlash.Enabled = true;
                 btnFlash.Select();
